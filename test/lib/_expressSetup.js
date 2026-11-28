@@ -44,7 +44,7 @@ function expressSetup () {
   // setup the express validator
   expressValidator(app, {
     exceptions: {
-      routes: ['/render-exception-route'],
+      routes: ['/render-exception-route', '/mounted/exempt*', '/array-exempt'],
       header: 'Partial',
       modelValue: '_disableValidator'
     }
@@ -155,6 +155,43 @@ function expressSetup () {
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.write(validHTML)
     res.end(() => {})
+  })
+
+  // invalid html on a route defined with a regex, which can't be glob matched against the route exceptions
+  app.get(/^\/regex-route$/, (req, res) => {
+    res.send(invalidHTML)
+  })
+
+  // invalid html on a route defined with an array of paths, one of which is a route exception
+  app.get(['/array-exempt', '/array-other'], (req, res) => {
+    res.send(invalidHTML)
+  })
+
+  // invalid html on routes defined on a router mounted under a path, where req.route.path is relative to the mount point
+  const router = express.Router()
+  router.get('/exempt', (req, res) => {
+    res.send(invalidHTML)
+  })
+  router.get('/checked', (req, res) => {
+    res.send(invalidHTML)
+  })
+  app.use('/mounted', router)
+
+  // invalid html containing a textarea, whose closing tag must not escape the textarea the error page stores the raw markup in
+  app.get('/textarea', (req, res) => {
+    res.send(invalidHTML.replace('<h1>hello</h1>', '<textarea></textarea><p id="leaked">leaked</p>'))
+  })
+
+  // invalid html sent with a custom status message through the raw node.js response api
+  app.get('/status-message', (req, res) => {
+    res.writeHead(200, 'Fine', { 'Content-Type': 'text/html' })
+    res.end(invalidHTML)
+  })
+
+  // invalid html marked as encoded, which the validator can't read and must leave alone
+  app.get('/encoded', (req, res) => {
+    res.set('Content-Encoding', 'identity')
+    res.send(invalidHTML)
   })
 
   // invalid html sent from middleware rather than a route, meaning req.route will be undefined

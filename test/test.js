@@ -171,6 +171,91 @@ test('sets the correct content length on a rewritten response', async () => {
   assert.equal(Number(res.headers.get('content-length')), Buffer.byteLength(text))
 })
 
+test('validates routes defined with a regex rather than crashing', async () => {
+  const res = await get('/regex-route')
+
+  assert.equal(res.status, 500)
+  assert.ok(res.text.includes(validationFailed))
+})
+
+test('skip validation on a route defined with an array of paths that includes an exception', async () => {
+  const res = await get('/array-other')
+
+  assert.equal(res.status, 200)
+  assert.equal(res.text, invalidHTML)
+})
+
+test('skip validation on an exception route inside a mounted router', async () => {
+  const res = await get('/mounted/exempt')
+
+  assert.equal(res.status, 200)
+  assert.equal(res.text, invalidHTML)
+})
+
+test('validates non-exception routes inside a mounted router', async () => {
+  const res = await get('/mounted/checked')
+
+  assert.equal(res.status, 500)
+  assert.ok(res.text.includes(validationFailed))
+})
+
+test('a textarea in the page does not break out of the error page raw markup', async () => {
+  const res = await get('/textarea')
+  const rawMarkup = res.text.slice(res.text.indexOf('<textarea hidden>'))
+
+  assert.equal(res.status, 500)
+  assert.ok(!res.text.includes('<p id="leaked">'), 'the page markup must not be rendered live on the error page')
+  assert.match(rawMarkup, /^<textarea hidden>\s*&lt;!DOCTYPE html&gt;/)
+  assert.ok(rawMarkup.includes('&lt;/textarea&gt;&lt;p id=&#34;leaked&#34;&gt;'))
+})
+
+test('drops the etag of the original body from a rewritten response', async () => {
+  const res = await fetch(`${origin}/invalid`)
+
+  assert.equal(res.status, 500)
+  assert.equal(res.headers.get('etag'), null)
+})
+
+test('keeps the etag on a response that is not rewritten', async () => {
+  const res = await fetch(`${origin}/valid`)
+
+  assert.equal(res.status, 200)
+  assert.ok(res.headers.get('etag'))
+})
+
+test('drops a custom status message when the status is changed to 500', async () => {
+  const res = await fetch(`${origin}/status-message`)
+
+  assert.equal(res.status, 500)
+  assert.notEqual(res.statusText, 'Fine')
+})
+
+test('skip validation on encoded responses', async () => {
+  const res = await get('/encoded')
+
+  assert.equal(res.status, 200)
+  assert.equal(res.text, invalidHTML)
+})
+
+test('lists every message reported on a line in its tooltip and separates warnings from errors', async () => {
+  const validate = expressValidator({ validatorConfig: { rules: { 'attr-quotes': ['error', { style: 'double' }], 'no-inline-style': 'warn' } } })
+  const text = await validate("<!DOCTYPE html>\n<html lang='en'><head><title>t</title></head><body><p style='color:red'>hi</p></body></html>")
+
+  assert.match(text, /<h2>Errors:<\/h2>\n<code class="validatorErrors">[^<]*Attribute &#34;lang&#34;/)
+  assert.match(text, /<h2>Warnings:<\/h2>\n<code class="validatorWarnings">[^<]*[Ii]nline style/)
+  const tooltip = text.match(/<span title='([^']*)' class='line-numbers error'>/)[1]
+  assert.equal(tooltip.split('&#10;').length, 3) // two quote errors and an inline style warning, all on line 2
+})
+
+test('highlights constructs that span several lines', async () => {
+  const validate = expressValidator({})
+  const text = await validate('<!DOCTYPE html>\n<html lang="en"><head><title>t</title></head><body><!-- one\ntwo --><img></body></html>')
+  const lines = [...text.matchAll(/<span (?:title='[^']*' )?class='line-numbers[^']*'>([\s\S]*?)<\/span>(?=<span (?:title='[^']*' )?class='line-numbers|<\/code>)/g)].map(match => match[1])
+
+  assert.equal(lines.length, 3)
+  assert.match(lines[2], /^<span class="token comment">two --><\/span>/) // the second line of the comment is still highlighted as a comment
+})
+
 test('valid HTML on res.send', async () => {
   const res = await get('/valid')
 
