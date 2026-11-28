@@ -1,3 +1,14 @@
+## 1.1.2
+
+- Improved the error page to list warnings separately from errors, show every message on a line in that line's tooltip, and highlight multi-line constructs such as comments and scripts correctly.
+- Changed routes defined with an array of paths to be exempt when any of those paths match `exceptions.routes`.
+- Removed the original body's `ETag` from rewritten responses, and stopped pairing a 500 status with the original custom status message.
+- Stopped validating responses with a `Content-Encoding` (e.g. compressed).
+- Fixed a crash that took down the whole process when a validated route was defined with a regex or an array of paths.
+- Fixed the error page breaking (and rendering part of the page live) when the page being validated contains a `</textarea>`.
+- Fixed `exceptions.routes` not matching routes defined on a router mounted under a path; the mount path is now included when matching.
+- Updated dependencies.
+
 ## 1.1.1
 
 - Improved error handling.
