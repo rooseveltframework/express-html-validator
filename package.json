@@ -1,6 +1,7 @@
 {
   "name": "express-html-validator",
   "description": "✅ Automatic HTML validation middleware for Express applications.",
+  "version": "1.1.2",
   "author": "Roosevelt Framework Team <rooseveltframework@gmail.com>",
   "contributors": [
     {
@@ -8,42 +9,45 @@
       "url": "https://github.com/rooseveltframework/express-html-validator/graphs/contributors"
     }
   ],
-  "version": "1.1.2",
+  "license": "CC-BY-4.0",
+  "homepage": "https://rooseveltframework.org/docs/express-html-validator/latest",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rooseveltframework/express-html-validator.git"
+  },
+  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6",
+  "keywords": [
+    "Express",
+    "Express.js",
+    "html",
+    "validation",
+    "html validator",
+    "html validation",
+    "middleware",
+    "w3c",
+    "roosevelt"
+  ],
+  "main": "express-html-validator.js",
   "files": [
     "templates",
     "express-html-validator.js",
     "*.md"
   ],
-  "homepage": "https://rooseveltframework.org/docs/express-html-validator/latest",
-  "license": "CC-BY-4.0",
-  "main": "express-html-validator.js",
-  "readmeFilename": "README.md",
   "engines": {
     "node": ">=22.5.0"
   },
   "dependencies": {
-    "html-validate": "11.23.0",
+    "html-validate": "11.29.0",
     "prismjs": "1.30.0"
   },
   "devDependencies": {
     "express": "5.3.0",
     "standard": "17.1.2",
-    "teddy": "2.3.4"
+    "teddy": "2.3.7"
   },
-  "repository": {
-    "type": "git",
-    "url": "git://github.com/rooseveltframework/express-html-validator.git"
-  },
-  "keywords": [
-    "Express",
-    "Express.js",
-    "html",
-    "validation"
-  ],
   "scripts": {
-    "coverage": "node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --test --experimental-test-coverage --test-coverage-include=express-html-validator.js --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/test.js",
     "lint": "standard",
-    "test": "node --test test/test.js"
-  },
-  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6"
+    "test": "node --test test/test.js",
+    "coverage": "node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --test --experimental-test-coverage --test-coverage-include=express-html-validator.js --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/test.js"
+  }
 }
