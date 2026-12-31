@@ -1,3 +1,19 @@
+## 1.1.3
+
+- Added support for setting `exceptions.routes` to a single route as a string.
+- Fixed crashes when a response is ended twice or an error is thrown after it is sent.
+- Fixed hangs, crashes, and corrupted responses when middleware that wraps the response, such as `compression` or `express-session`, is added after the validator.
+- Fixed dropped responses when middleware added before the validator sets a header in `res.end`.
+- Fixed browsers caching the error page.
+- Fixed the "Display anyway" button not running the scripts in the page's `<head>` and dropping the attributes of its `<html>` tag.
+- Fixed incorrect `Content-Length` headers on responses to `HEAD` requests and on responses with a `Transfer-Encoding` or `Trailer` header.
+- Fixed repeated headers, such as `Set-Cookie`, being dropped when `res.writeHead` is called with an array of headers.
+- Fixed the error page being sent with a custom `res.statusMessage` or a charset other than UTF-8.
+- Fixed valid HTML that isn't UTF-8 encoded being corrupted.
+- Fixed regexes in `exceptions.routes` disabling validation on all routes.
+- Fixed invalid HTML and low contrast text on the error page.
+- Updated dependencies.
+
 ## 1.1.2
 
 - Improved the error page to list warnings separately from errors, show every message on a line in that line's tooltip, and highlight multi-line constructs such as comments and scripts correctly.

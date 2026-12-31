@@ -1,257 +1,184 @@
-const fs = require('fs')
-const path = require('path')
+const fs = require('node:fs')
+const path = require('node:path')
+const { HtmlValidate, Severity } = require('html-validate')
 const Prism = require('prismjs')
-const { HtmlValidate } = require('html-validate')
-const prismStyleSheet = fs.readFileSync(require.resolve('prismjs/themes/prism.css'), 'utf8')
-const validatorErrorPage = fs.readFileSync(path.join(__dirname, 'templates/errorPage.html'), 'utf8')
-const defaultRules = { extends: ['html-validate:standard'] } // default html-validate rules to use when none are passed
-const modelReference = Symbol('expressHtmlValidatorModel') // where the model from a res.render is stashed on the response object
-
-// replace each ${name} placeholder in the template with the matching model value; values are inserted as-is and never rescanned, so a value containing ${...} is left alone
-function renderTemplate (template, model) {
-  return template.replace(/\$\{(\w+)\}/g, (placeholder, key) => Object.hasOwn(model, key) ? model[key] : placeholder)
-}
-
-// syntax highlight the markup as a whole so constructs spanning several lines (comments, scripts, long tags) are tokenized correctly, then split it into lines, closing any spans still open at the end of a line and reopening them at the start of the next so each line is self-contained markup
-function highlightLines (markup) {
-  const highlighted = Prism.highlight(markup, Prism.languages.markup, 'markup')
-  const openTags = []
-  const lines = []
-  for (const line of highlighted.split(/\r?\n/)) {
-    const reopened = openTags.join('')
-    for (const [tag] of line.matchAll(/<span[^>]*>|<\/span>/g)) {
-      if (tag === '</span>') openTags.pop()
-      else openTags.push(tag)
-    }
-    lines.push(reopened + line + '</span>'.repeat(openTags.length))
-  }
-  return lines
-}
+const errorPage = fs.readFileSync(path.join(__dirname, 'templates/errorPage.html'), 'utf8')
+const prismStyle = fs.readFileSync(require.resolve('prismjs/themes/prism.css'), 'utf8')
+const modelReference = Symbol('expressHtmlValidatorModel') // where the model passed to res.render is stored on the response
 
 function escapeHtml (string) {
   return string.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&#34;').replace(/'/g, '&#39;')
 }
 
-function wildcardMatch (str, matchList) {
-  for (const rule of matchList) {
-    if (path.matchesGlob(str, path.normalize(rule).replace(/\\/g, '/'))) return true // normalize windows; including normalizing the slashes
-  }
-  return false
-}
-
-// locate the root directory of the app consuming this module
-function getAppDir () {
-  const nodeModules = `${path.sep}node_modules${path.sep}`
-  const cwd = process.cwd()
-  const cwdPos = cwd.indexOf(nodeModules)
-  if (cwdPos !== -1) return cwd.substring(0, cwdPos) // cwd is somewhere inside of a node_modules folder
-  if (fs.existsSync(path.join(cwd, 'package.json'))) return cwd // cwd is the app root
-  const dirPos = __dirname.indexOf(nodeModules) // fall back to this module's own location
-  if (dirPos === -1) return path.normalize(path.join(__dirname, '..'))
-  return __dirname.substring(0, dirPos)
-}
-
-// determine which html-validate rules to use: the ones passed in, the ones in the app's config file, or the defaults
-function resolveRules (validatorConfig) {
-  if (validatorConfig && typeof validatorConfig === 'object' && Object.keys(validatorConfig).length > 0) return validatorConfig
-  const ruleFile = path.join(getAppDir(), '.htmlValidate.json') // when no config is passed check for a config file
-  if (fs.existsSync(ruleFile)) return JSON.parse(fs.readFileSync(ruleFile, 'utf8'))
-  return defaultRules
-}
-
-// buffers the response body so it can be rewritten before it is sent
-// derived from the tamper module: https://github.com/fgnass/tamper (MIT, Copyright (c) 2019 Felix Gnass)
-// the accept callback is handed the request and response once the headers are known. returning a function from it captures the body and hands it to that function to rewrite, returning anything falsy lets the response proceed untouched
-function captureResponseBody (accept) {
-  return function (req, res, next) {
-    const original = { write: res.write, end: res.end, writeHead: res.writeHead }
-    const chunks = []
-    let rewrite = null
-    let headersSet = false
-    let statusMessage
-    let heldStatusCode
-
-    function restore () {
-      res.write = original.write
-      res.end = original.end
-      res.writeHead = original.writeHead
-    }
-
-    // the accept callback needs final headers to make its decision, so force them to be set before any body is written
-    function mustCapture () {
-      if (!headersSet) res.writeHead(res.statusCode)
-      return !!rewrite
-    }
-
-    function toBuffer (chunk, encoding) {
-      return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8')
-    }
-
-    res.writeHead = function (statusCode, message, headers) {
-      if (message !== null && typeof message === 'object') { // the status message is optional
-        headers = message
-        message = undefined
+// warn about params that look like a typo of a supported one. other unknown params are ignored, since roosevelt passes some of its own
+function warnAboutTypos (params, supportedParams) {
+  for (const name in params) {
+    if (supportedParams.includes(name)) continue
+    const suggestion = supportedParams.find(param => {
+      // levenshtein distance, computed one row at a time
+      let row = Array.from({ length: param.length + 1 }, (_, index) => index)
+      for (let i = 1; i <= name.length; i++) {
+        const nextRow = [i]
+        for (let j = 1; j <= param.length; j++) {
+          nextRow[j] = Math.min(row[j] + 1, nextRow[j - 1] + 1, row[j - 1] + (name[i - 1].toLowerCase() === param[j - 1].toLowerCase() ? 0 : 1))
+        }
+        row = nextRow
       }
-      this.statusCode = statusCode
-      heldStatusCode = statusCode
-      statusMessage = message
-      if (Array.isArray(headers)) for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]) // headers can be a flat array of key value pairs
-      else for (const name in headers) this.setHeader(name, headers[name])
-      headersSet = true
-      this.writeHead = original.writeHead
-      try {
-        rewrite = accept(req, this)
-      } catch (error) { // a throw here would leave write and end patched with no rewrite to hand the body to, so they would call themselves forever; let the response through untouched instead
-        process.emitWarning(error)
-        rewrite = null
-      }
-      if (rewrite) return this // hold the headers back until the body has been rewritten and its length is known
-      this.write = original.write // nothing to rewrite, so un-patch the response and let it proceed as usual
-      this.end = original.end
-      return this.writeHead(statusCode, statusMessage)
-    }
-
-    res.write = function (chunk, encoding, callback) {
-      if (typeof encoding === 'function') {
-        callback = encoding
-        encoding = undefined
-      }
-      if (!mustCapture()) return this.write(chunk, encoding, callback)
-      if (chunk) chunks.push(toBuffer(chunk, encoding))
-      if (callback) process.nextTick(callback)
-      return true
-    }
-
-    res.end = function (chunk, encoding, callback) {
-      if (typeof chunk === 'function') {
-        callback = chunk
-        chunk = undefined
-      } else if (typeof encoding === 'function') {
-        callback = encoding
-        encoding = undefined
-      }
-      if (!mustCapture()) return this.end(chunk, encoding, callback)
-      if (chunk) chunks.push(toBuffer(chunk, encoding))
-      const body = Buffer.concat(chunks).toString()
-      const send = (finalBody) => {
-        restore()
-        if (finalBody !== body) this.removeHeader('ETag') // the etag was computed from the original body, so it no longer describes what is being sent
-        this.setHeader('Content-Length', Buffer.byteLength(finalBody))
-        this.writeHead(this.statusCode, this.statusCode === heldStatusCode ? statusMessage : undefined) // drop a custom status message if the rewrite changed the status, so a 500 doesn't go out as "500 OK"
-        this.end(finalBody, callback)
-      }
-      // the rewrite is called inside the chain rather than handed to Promise.resolve, so that a rewrite which throws outright is caught here alongside one that rejects; calling it first would let a throw escape res.end, taking the process down with the response never sent
-      Promise.resolve().then(() => rewrite(body)).then(send, error => { // send the body untouched rather than losing the response if the rewrite fails
-        process.emitWarning(error)
-        send(body)
-      })
-      return this
-    }
-
-    next()
+      return row[param.length] <= param.length / 3
+    })
+    if (suggestion) process.emitWarning(`express-html-validator: there is no "${name}" param, so it has no effect. Did you mean "${suggestion}"?`)
   }
 }
 
 module.exports = (app, params) => {
-  if (typeof app?.listen === 'function') params = params || {} // two arguments
-  else {
-    params = app // one argument
+  // the app is optional
+  if (typeof app?.listen !== 'function') {
+    params = app
     app = null
   }
-  const render = app ? app.response.render : null
-  const routeException = params?.exceptions?.routes || []
-  const headerException = (params?.exceptions?.header || 'Partial').toLowerCase()
-  const modelException = params?.exceptions?.modelValue || '_disableValidator'
-  const htmlValidate = new HtmlValidate(resolveRules(params?.validatorConfig))
+  const { exceptions, validatorConfig } = params || {}
+  warnAboutTypos(params, ['exceptions', 'validatorConfig'])
+  warnAboutTypos(exceptions, ['routes', 'header', 'modelValue'])
+  const routeExceptions = [exceptions?.routes].flat().filter(route => typeof route === 'string')
+  const headerException = (exceptions?.header || 'Partial').toLowerCase()
+  const modelException = exceptions?.modelValue || '_disableValidator'
 
-  function reqExemptFromValidation (req, res) {
-    // check for route exemptions: route paths are relative to the router they are defined on, so prefix the router's mount point; a route can also be defined with a regex (which can't be glob matched and is skipped) or an array of paths (exempt if any of them match)
-    if (req.route?.path) {
-      const routePaths = [req.route.path].flat().filter(routePath => typeof routePath === 'string')
-      const baseUrl = req.baseUrl || ''
-      if (routePaths.some(routePath => wildcardMatch(baseUrl && routePath === '/' ? baseUrl : `${baseUrl}${routePath}`, routeException))) return true
-    }
-
-    // check for model exemptions
-    if (res[modelReference]?.[modelException]) return true
-
-    // check for head exemptions
-    if (headerException) {
-      if (req.headers[headerException]) return true // check the request header
-      if (res.getHeader(headerException)) return true // check the response header
-    }
-
-    return false
+  // use the rules passed in, the ones in the app's config file, or the defaults
+  let rules = validatorConfig
+  if (typeof rules !== 'object' || !Object.keys(rules || {}).length) {
+    // the app root is the folder the app was started from if it has a package.json, otherwise the folder this module is in. a folder inside of node_modules stands for the app it is installed in
+    const [startDir, installDir] = [process.cwd(), __dirname].map(dir => dir.split(`${path.sep}node_modules${path.sep}`)[0])
+    const configFile = path.join(fs.existsSync(path.join(startDir, 'package.json')) ? startDir : installDir, '.htmlValidate.json')
+    rules = fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : { extends: ['html-validate:standard'] }
   }
+  const htmlValidate = new HtmlValidate(rules)
 
-  async function validate (body, res) {
-    const report = await htmlValidate.validateString(body) // run the validator against the response body
-    if (!report.valid) {
-      // the html failed validation
-      const lineMessages = new Map() // line number => every message reported on that line
-      let parsedErrors = ''
-      let parsedWarnings = ''
-      for (const result of report.results[0].messages) {
-        const message = escapeHtml(result.message)
-        const entry = `${message}\nAt line ${result.line}, column ${result.column}\n\n` // message followed by its line and column numbers
-        if (result.severity === 2) parsedErrors += entry // html-validate severities: 2 is an error, 1 is a warning
-        else parsedWarnings += entry
-        lineMessages.set(result.line, [...(lineMessages.get(result.line) || []), message])
-      }
-      const errorList = parsedErrors ? `<h2>Errors:</h2>\n<code class="validatorErrors">${parsedErrors}</code>` : ''
-      const warningList = parsedWarnings ? `<h2>Warnings:</h2>\n<code class="validatorWarnings">${parsedWarnings}</code>` : ''
+  // returns the html unchanged if it is valid, or an error page if it isn't
+  function validate (html) {
+    const report = htmlValidate.validateStringSync(html)
+    if (report.valid) return html
 
-      // start building out stylized markup block
-      let formattedHTML = '<pre class=\'markup\'>\n<code class="language-html">\n'
-      const markupArray = highlightLines(body)
-
-      // add line number highlighting for detected errors
-      for (const [index, markupLine] of markupArray.entries()) {
-        const messages = lineMessages.get(index + 1)
-        if (messages) formattedHTML += `<span title='${messages.join('&#10;')}' class='line-numbers error'>` // &#10; puts each message on its own line in the tooltip
-        else formattedHTML += '<span class=\'line-numbers\'>'
-        formattedHTML += markupLine
-        formattedHTML += '</span>'
-      }
-
-      // cap off the stylized markup blocks
-      formattedHTML += '</code>\n</pre>'
-      formattedHTML = `<h2>Markup used:</h2>\n${formattedHTML}`
-
-      // use 500 status for the validation error
-      if (res) res.status(500)
-
-      // build a model that includes error data, markup, and styling
-      const model = {
-        prismStyle: prismStyleSheet,
-        preWidth: markupArray.length.toString().length * 8,
-        errors: errorList,
-        warnings: warningList,
-        markup: formattedHTML,
-        rawMarkup: escapeHtml(body) // escaped so a </textarea> in the page can't close the textarea holding it; the browser decodes the entities, so the textarea's value is still the original markup
-      }
-
-      // parse error page template and replace response body with it
-      body = renderTemplate(validatorErrorPage, model)
+    const lineMessages = {} // the messages reported on each line
+    let errors = ''
+    let warnings = ''
+    for (const { message, severity, line, column } of report.results[0].messages) {
+      const text = escapeHtml(message)
+      const entry = `${text}\nAt line ${line}, column ${column}\n\n`
+      if (severity === Severity.ERROR) errors += entry
+      else warnings += entry
+      lineMessages[line] = [...(lineMessages[line] || []), text]
     }
 
-    return body
+    // highlight the markup, then split it into lines. spans still open at the end of a line are closed there and reopened on the next one
+    const openSpans = []
+    const lines = Prism.highlight(html, Prism.languages.markup, 'markup').split(/\r?\n/).map((line, index) => {
+      const reopenedSpans = openSpans.join('')
+      for (const [tag] of line.matchAll(/<span[^>]*>|<\/span>/g)) {
+        if (tag === '</span>') openSpans.pop()
+        else openSpans.push(tag)
+      }
+      const messages = lineMessages[index + 1]
+      const attributes = messages ? `title='${messages.join('&#10;')}' class='line-numbers error'` : "class='line-numbers'" // &#10; is a line break
+      return `<span ${attributes}>${reopenedSpans}${line}${'</span>'.repeat(openSpans.length)}</span>`
+    })
+
+    // fill in the placeholders in the error page
+    const values = {
+      prismStyle,
+      lineNumberWidth: String(lines.length).length,
+      errors,
+      warnings: warnings && `<h2>Warnings:</h2>\n<code class="validatorWarnings">${warnings}</code>`,
+      markup: lines.join(''),
+      rawMarkup: escapeHtml(html)
+    }
+    return errorPage.replace(/\$\{(\w+)\}/g, (placeholder, name) => values[name])
   }
 
   if (app) {
-    // use some method overload trickery to store a usable model reference
+    // store the model passed to res.render on the response
+    const { render } = app.response
     app.response.render = function (...args) {
-      const [, model] = args
-      if (model && typeof model === 'object') this[modelReference] = model // store a reference to the model on the response itself so concurrent requests can't clobber each other
+      if (args[1] && typeof args[1] === 'object') this[modelReference] = args[1]
       return render.apply(this, args)
     }
 
-    // validate responses under the right conditions
-    // encoded (e.g. compressed) bodies are skipped because they can't be read as html
-    app.use(captureResponseBody((req, res) => {
-      if (res.statusCode === 200 && res.getHeader?.('Content-Type')?.includes('text/html') && !res.getHeader('Content-Encoding') && !reqExemptFromValidation(req, res)) return async (body) => await validate(body, res)
-    }))
+    // hold html responses back until they are validated
+    //
+    // derived from the tamper module: https://github.com/fgnass/tamper (MIT, Copyright (c) 2019 Felix Gnass)
+    app.use((req, res, next) => {
+      const { end, write, writeHead } = res
+      const chunks = []
+      let isHeld // undefined until the headers are set
+      let areHeadersHeld = false // whether writeHead was called while the response was held back. if it was not, the original end calls it
+
+      // store a chunk of the body if the response is held back, and return whether it is
+      function hold (chunk, encoding) {
+        if (isHeld === undefined) {
+          // a route can have a list of paths, some of which can be regexes, and they are relative to the router the route is on
+          const routePaths = [req.route?.path].flat().filter(routePath => typeof routePath === 'string').map(routePath => routePath === '/' ? req.baseUrl || '/' : req.baseUrl + routePath)
+
+          isHeld = Boolean(
+            req.method !== 'HEAD' &&
+            res.statusCode === 200 &&
+            res.get('Content-Type')?.includes('text/html') &&
+            !res.get('Content-Encoding') && // encoded bodies, such as compressed ones, can't be read as html
+            !req.headers[headerException] &&
+            !res.get(headerException) &&
+            !res[modelReference]?.[modelException] &&
+            !routePaths.some(routePath => routeExceptions.some(route => path.posix.matchesGlob(routePath, path.posix.normalize(route))))
+          )
+        }
+        if (isHeld && chunk && typeof chunk !== 'function') chunks.push(Buffer.from(chunk, encoding))
+        return isHeld
+      }
+
+      res.writeHead = (statusCode, message, headers) => {
+        res.statusCode = statusCode
+        if (typeof message === 'string') res.statusMessage = message
+        else headers ??= message // the message is optional
+        if (Array.isArray(headers)) {
+          // a flat list of names and values, in which a name can be repeated
+          for (let i = 0; i < headers.length; i += 2) res.removeHeader(headers[i])
+          for (let i = 0; i < headers.length; i += 2) res.appendHeader(headers[i], headers[i + 1])
+        } else for (const [name, value] of Object.entries(headers || {})) res.setHeader(name, value)
+
+        areHeadersHeld = hold()
+        return areHeadersHeld ? res : writeHead.call(res, statusCode)
+      }
+
+      res.write = (...args) => {
+        if (!hold(...args)) return write.apply(res, args)
+        const callback = args.find(arg => typeof arg === 'function')
+        if (callback) process.nextTick(callback)
+        return true
+      }
+
+      res.end = (...args) => {
+        if (!hold(...args)) return end.apply(res, args)
+        isHeld = false
+        let body = Buffer.concat(chunks)
+        try {
+          const html = body.toString()
+          const page = validate(html)
+          if (page !== html) {
+            body = Buffer.from(page)
+            res.statusCode = 500
+            res.statusMessage = 'Internal Server Error'
+            res.type('html')
+            res.set('Cache-Control', 'no-store')
+            res.removeHeader('ETag')
+          }
+        } catch (error) {
+          process.emitWarning(error) // the page is sent unchanged if the validator fails
+        }
+        if (res.hasHeader('Content-Length')) res.setHeader('Content-Length', body.length)
+        if (areHeadersHeld) writeHead.call(res, res.statusCode)
+        return end.call(res, body, args.find(arg => typeof arg === 'function'))
+      }
+
+      next()
+    })
   }
 
-  return validate // export validate function for general use
+  return async html => validate(html)
 }
