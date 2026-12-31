@@ -1,37 +1,35 @@
 const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const express = require('express')
 const fs = require('node:fs')
 const path = require('node:path')
 const { after, before, test } = require('node:test')
 const expressValidator = require('..')
-const expressSetup = require('./lib/_expressSetup')
-const { brokenValidatorSetup, invalidHTML, validHTML } = expressSetup
-
-// below 32768, which is where operating systems start handing out ports for outbound connections: linux uses 32768-60999 and macos and windows use 49152-65535, so a port inside those ranges can be taken by something else on the machine and leave the suite failing on a port nothing appears to be listening on
-const port = 30711
-const origin = `http://localhost:${port}`
+const { invalidHTML, testApp, validHTML } = require('./lib/_expressSetup')
 const fixtures = path.join(__dirname, 'fixtures')
 const validationFailed = 'HTML did not pass validator'
-
-let server
+const servers = []
+let origin // of the test app
 
 before(async () => {
-  server = await listen(expressSetup(), port)
+  origin = await start(testApp)
 })
 
 after(() => {
-  server.close()
+  for (const server of servers) server.close()
 })
 
-// start an app and wait for it to be ready for requests
-function listen (app, port) {
-  return new Promise(resolve => {
-    const listener = app.listen(port, () => resolve(listener))
-  })
+// start an app on a free port and return its origin
+async function start (app) {
+  const server = app.listen(0)
+  servers.push(server)
+  await once(server, 'listening')
+  return `http://localhost:${server.address().port}`
 }
 
-// make a request against the test app
+// make a request against the test app, or against another one if it is given a full url
 async function get (route, headers) {
-  const res = await fetch(`${origin}${route}`, { headers })
+  const res = await fetch(new URL(route, origin), { headers })
   return { status: res.status, text: await res.text() }
 }
 
@@ -51,7 +49,7 @@ test('standalone validator flags invalid HTML', async () => {
   const text = await validate(invalidHTML)
 
   assert.ok(text.includes(validationFailed))
-  assert.match(text, /failed to tokenize/) // the markup is malformed, so it must be reported as a parser error
+  assert.match(text, /failed to tokenize/) // malformed markup is reported as a parser error
 })
 
 test('standalone validator passes valid HTML through untouched', async () => {
@@ -66,7 +64,7 @@ test('invalid HTML on res.send', async () => {
 
   assert.equal(res.status, 500)
   assert.ok(res.text.includes(validationFailed))
-  assert.match(res.text, /failed to tokenize/) // no template engine is involved here, so the malformed markup reaches the validator intact
+  assert.match(res.text, /failed to tokenize/)
 })
 
 test('invalid HTML on res.sendFile', async () => {
@@ -74,7 +72,7 @@ test('invalid HTML on res.sendFile', async () => {
 
   assert.equal(res.status, 500)
   assert.ok(res.text.includes(validationFailed))
-  assert.match(res.text, /failed to tokenize/) // files are served as they are on disk, so the malformed markup reaches the validator intact
+  assert.match(res.text, /failed to tokenize/)
 })
 
 test('invalid HTML on res.render with empty model', async () => {
@@ -89,7 +87,7 @@ test('invalid HTML on res.render with model', async () => {
 
   assert.equal(res.status, 500)
   assert.ok(res.text.includes(validationFailed))
-  assert.match(res.text, /element must have/) // templates are rendered before validation, so this fixture is invalid in a way the template engine leaves alone
+  assert.match(res.text, /element must have/) // this template is invalid in a way that the template engine leaves alone
 })
 
 test('invalid HTML on res.render with callback', async () => {
@@ -135,25 +133,126 @@ test('valid HTML sent through the raw response API ending with only a callback',
   assert.equal(res.text, validHTML)
 })
 
-test('send the response untouched when the validator itself fails', async () => {
-  // this test deliberately trips the validator, so node's warning printer is swapped out for one that collects the warning it emits
-  const warnings = []
-  const printWarnings = process.listeners('warning')
-  process.removeAllListeners('warning')
-  process.on('warning', warning => warnings.push(warning))
-  const brokenServer = await listen(brokenValidatorSetup(), port + 1)
+test('sends valid HTML that is not UTF-8 untouched', async () => {
+  const res = await fetch(`${origin}/latin1`)
+  const body = Buffer.from(await res.arrayBuffer())
 
-  try {
-    const res = await fetch(`http://localhost:${port + 1}/valid`)
+  assert.equal(res.status, 200)
+  assert.equal(body.toString('latin1'), validHTML.replace('hello', 'olé'))
+})
+
+test('keeps repeated headers sent through the raw response API', async () => {
+  const res = await fetch(`${origin}/raw-headers-list`)
+
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.headers.getSetCookie(), ['a=1', 'b=2'])
+})
+
+test('sends the headers of the page in response to a HEAD request', async () => {
+  const res = await fetch(`${origin}/valid`, { method: 'HEAD' })
+
+  assert.equal(res.status, 200)
+  assert.equal(Number(res.headers.get('content-length')), Buffer.byteLength(validHTML))
+})
+
+test('ending a response twice', async () => {
+  const res = await get('/ended-twice')
+
+  assert.equal(res.status, 200)
+  assert.equal(res.text, validHTML)
+})
+
+test('an error thrown after the response is sent', async () => {
+  const res = await get('/throw-after-send')
+
+  assert.equal(res.status, 200)
+  assert.equal(res.text, validHTML)
+})
+
+test('an error thrown after a part of the response is written', async () => {
+  const res = await get('/throw-after-write')
+
+  assert.equal(res.status, 500)
+  assert.equal(res.text, `<!-- first part -->${validHTML}<!-- thrown after writing a part of the response -->`)
+})
+
+test('middleware added after the validator that also wraps the response', async () => {
+  const app = express()
+  expressValidator(app)
+  app.use((req, res, next) => {
+    const { end, write, writeHead } = res
+
+    // change each chunk of the body, like compression does
+    res.write = chunk => write.call(res, chunk.replace('hello', 'goodbye'))
+
+    // set a cookie when the headers are written, and write them before ending the response, like express-session does
+    res.writeHead = (...args) => {
+      res.append('Set-Cookie', 'a=1')
+      return writeHead.apply(res, args)
+    }
+    res.end = () => {
+      if (!res.headersSent) res.writeHead(res.statusCode)
+      return end.call(res)
+    }
+    next()
+  })
+  app.get('/text', (req, res) => {
+    res.type('text')
+    res.write('hello ')
+    res.write('hello')
+    res.end()
+  })
+  app.get('/html', (req, res) => {
+    res.type('html')
+    res.write(validHTML)
+    res.end()
+  })
+  const wrappedOrigin = await start(app)
+
+  assert.equal((await get(`${wrappedOrigin}/text`)).text, 'goodbye goodbye')
+  assert.equal((await get(`${wrappedOrigin}/html`)).text, validHTML.replace('hello', 'goodbye'))
+  assert.deepEqual((await fetch(`${wrappedOrigin}/html`)).headers.getSetCookie(), ['a=1'])
+})
+
+test('middleware added before the validator that sets a header when the response ends', async () => {
+  const app = express()
+  app.use((req, res, next) => {
+    const { end } = res
+    res.end = (...args) => {
+      res.set('X-Ended', 'yes')
+      return end.apply(res, args)
+    }
+    next()
+  })
+  expressValidator(app)
+  app.get('/html', (req, res) => {
+    res.send(validHTML)
+  })
+  app.get('/json', (req, res) => {
+    res.json({ hello: 'world' })
+  })
+  const wrappedOrigin = await start(app)
+
+  for (const route of ['/html', '/json']) {
+    const res = await fetch(`${wrappedOrigin}${route}`)
 
     assert.equal(res.status, 200)
-    assert.equal(await res.text(), validHTML) // the response goes out untouched rather than hanging
-    assert.match(warnings[0]?.message || '', /Failed to load configuration/) // and the failure is surfaced rather than swallowed
-  } finally {
-    brokenServer.close()
-    process.removeAllListeners('warning')
-    for (const listener of printWarnings) process.on('warning', listener)
+    assert.equal(res.headers.get('x-ended'), 'yes')
   }
+})
+
+test('send the response untouched when the validator itself fails', async t => {
+  const emitWarning = t.mock.method(process, 'emitWarning', () => {})
+  const app = express()
+  expressValidator(app, { validatorConfig: { extends: ['html-validate:does-not-exist'] } })
+  app.get('/', (req, res) => {
+    res.send(validHTML)
+  })
+  const res = await get(await start(app))
+
+  assert.equal(res.status, 200)
+  assert.equal(res.text, validHTML)
+  assert.match(emitWarning.mock.calls[0].arguments[0].message, /Failed to load configuration/)
 })
 
 test('skips validation on responses that are not a 200', async () => {
@@ -209,11 +308,20 @@ test('a textarea in the page does not break out of the error page raw markup', a
   assert.ok(rawMarkup.includes('&lt;/textarea&gt;&lt;p id=&#34;leaked&#34;&gt;'))
 })
 
-test('drops the etag of the original body from a rewritten response', async () => {
-  const res = await fetch(`${origin}/invalid`)
+test('replaces the headers that describe the original body on a rewritten response', async () => {
+  const res = await fetch(`${origin}/invalid-file`)
 
   assert.equal(res.status, 500)
   assert.equal(res.headers.get('etag'), null)
+  assert.equal(res.headers.get('cache-control'), 'no-store')
+})
+
+test('sends the error page as UTF-8 regardless of the charset of the original body', async () => {
+  const res = await fetch(`${origin}/latin1-invalid`)
+
+  assert.equal(res.status, 500)
+  assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8')
+  assert.ok((await res.text()).includes(validationFailed))
 })
 
 test('keeps the etag on a response that is not rewritten', async () => {
@@ -224,10 +332,12 @@ test('keeps the etag on a response that is not rewritten', async () => {
 })
 
 test('drops a custom status message when the status is changed to 500', async () => {
-  const res = await fetch(`${origin}/status-message`)
+  for (const route of ['/status-message', '/raw-status-message']) {
+    const res = await fetch(`${origin}${route}`)
 
-  assert.equal(res.status, 500)
-  assert.notEqual(res.statusText, 'Fine')
+    assert.equal(res.status, 500)
+    assert.equal(res.statusText, 'Internal Server Error')
+  }
 })
 
 test('skip validation on encoded responses', async () => {
@@ -241,8 +351,8 @@ test('lists every message reported on a line in its tooltip and separates warnin
   const validate = expressValidator({ validatorConfig: { rules: { 'attr-quotes': ['error', { style: 'double' }], 'no-inline-style': 'warn' } } })
   const text = await validate("<!DOCTYPE html>\n<html lang='en'><head><title>t</title></head><body><p style='color:red'>hi</p></body></html>")
 
-  assert.match(text, /<h2>Errors:<\/h2>\n<code class="validatorErrors">[^<]*Attribute &#34;lang&#34;/)
-  assert.match(text, /<h2>Warnings:<\/h2>\n<code class="validatorWarnings">[^<]*[Ii]nline style/)
+  assert.match(text, /<h2>Errors:<\/h2>\s*<code class="validatorErrors">[^<]*Attribute &#34;lang&#34;/)
+  assert.match(text, /<h2>Warnings:<\/h2>\s*<code class="validatorWarnings">[^<]*[Ii]nline style/)
   const tooltip = text.match(/<span title='([^']*)' class='line-numbers error'>/)[1]
   assert.equal(tooltip.split('&#10;').length, 3) // two quote errors and an inline style warning, all on line 2
 })
@@ -254,6 +364,14 @@ test('highlights constructs that span several lines', async () => {
 
   assert.equal(lines.length, 3)
   assert.match(lines[2], /^<span class="token comment">two --><\/span>/) // the second line of the comment is still highlighted as a comment
+})
+
+test('the error page is valid HTML', async () => {
+  const validate = expressValidator({})
+  const errorPage = await validate(invalidHTML)
+
+  assert.ok(errorPage.includes(validationFailed))
+  assert.equal(await validate(errorPage), errorPage)
 })
 
 test('valid HTML on res.send', async () => {
@@ -282,6 +400,23 @@ test('skip validation when hitting the exception route', async () => {
 
   assert.equal(res.status, 200)
   assert.ok(!res.text.includes(validationFailed))
+})
+
+test('route exceptions can be a single string, and ones that are not strings are ignored', async () => {
+  for (const routes of ['/exempt', [/.*/, '/exempt']]) {
+    const app = express()
+    expressValidator(app, { exceptions: { routes } })
+    app.get('/exempt', (req, res) => {
+      res.send(invalidHTML)
+    })
+    app.get('/checked', (req, res) => {
+      res.send(invalidHTML)
+    })
+    const exceptionsOrigin = await start(app)
+
+    assert.equal((await get(`${exceptionsOrigin}/exempt`)).status, 200)
+    assert.equal((await get(`${exceptionsOrigin}/checked`)).status, 500)
+  }
 })
 
 test('skip validation when res.render model includes exception', async () => {
@@ -319,18 +454,13 @@ test('skip validation on res.json', async () => {
   assert.ok(!res.text.includes(validationFailed))
 })
 
-test('use config file when validatorConfig is undefined', async () => {
-  const validate = validatorFromAppRoot('configured', {})
-  const text = await validate(validHTML) // the config file demands double quoted attributes, this markup uses single quotes
+test('use config file when validatorConfig is empty', async () => {
+  for (const validatorConfig of [undefined, null, {}]) {
+    const validate = validatorFromAppRoot('configured', { validatorConfig })
+    const text = await validate(validHTML) // the config file demands double quoted attributes and this markup uses single quotes
 
-  assert.ok(text.includes(validationFailed))
-})
-
-test('use config file when validatorConfig is an empty object', async () => {
-  const validate = validatorFromAppRoot('configured', { validatorConfig: {} })
-  const text = await validate(validHTML)
-
-  assert.ok(text.includes(validationFailed))
+    assert.ok(text.includes(validationFailed))
+  }
 })
 
 test('use validatorConfig when one is supplied, ignoring the config file', async () => {
@@ -359,6 +489,21 @@ test('use defaults when validatorConfig is an empty object and no config file ex
   const text = await validate(validHTML)
 
   assert.equal(text, validHTML)
+})
+
+test('use defaults when started outside of an app', async () => {
+  const validate = validatorFromAppRoot('.', {})
+  const text = await validate(validHTML)
+
+  assert.equal(text, validHTML)
+})
+
+test('warns about params that look like a typo of a supported one', t => {
+  const emitWarning = t.mock.method(process, 'emitWarning', () => {})
+  expressValidator({ enable: true, validatorConfg: {}, exceptions: { route: [], modelvalue: '' } })
+  const suggestions = emitWarning.mock.calls.map(call => call.arguments[0].match(/Did you mean "(\w+)"/)[1])
+
+  assert.deepEqual(suggestions, ['validatorConfig', 'routes', 'modelValue'])
 })
 
 test('concurrent requests do not share render models with each other', async () => {
